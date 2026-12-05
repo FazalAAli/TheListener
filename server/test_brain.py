@@ -22,6 +22,15 @@ WAKE_CASES = {
 for text, want in WAKE_CASES.items():
     assert brain.wake(text) == want, (text, brain.wake(text), want)
 
+MEETING_CASES = [("start the meeting", False, "start"), ("end the meeting", True, "end"),
+                 ("and the meeting", True, "end"), ("the meeting", False, "start"),
+                 ("stop meeting", True, "end"), ("note that the meeting moved to Tuesday", True, None),
+                 ("remind me to call Sam", True, None),
+                 ("remind me to stop by after the meeting", True, None),
+                 ("let's start the weekly meeting", False, "start")]
+for cmd, active, want in MEETING_CASES:
+    assert brain.meeting_intent(cmd, active) == want, (cmd, active, brain.meeting_intent(cmd, active), want)
+
 # Segmenter with a fake VAD: probabilities scripted per frame.
 F = np.zeros(stt.FRAME, np.int16)
 probs = iter([0.0] * 5 + [0.9] * 20 + [0.0] * stt.END_SILENCE + [0.9] * 3 + [0.0] * stt.END_SILENCE)

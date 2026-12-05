@@ -3,6 +3,7 @@ real mic), or feed it straight into the server as a fake device.
 
   python sim.py say "hey listener, remind me to call Sam"      # play through speakers
   python sim.py feed "hello there" [host] [port]               # fake device over TCP
+  python sim.py press [1|2]                                    # BOOT short/long press
 """
 import pathlib
 import socket
@@ -66,8 +67,18 @@ def feed(audio, host="127.0.0.1", port=8081, realtime=True, button=None):
                 time.sleep(FRAME / RATE)
 
 
+def press(kind=1, host="127.0.0.1", port=8081):
+    """Simulated BOOT press (1 = short, 2 = long) over its own connection: same path as the device."""
+    with socket.create_connection((host, port)) as s:
+        s.sendall(struct.pack("<BHB", 2, 1, kind))
+        time.sleep(0.3)
+
+
 if __name__ == "__main__":
-    cmd, text = sys.argv[1], sys.argv[2]
+    cmd, text = sys.argv[1], (sys.argv[2:3] or [""])[0]
+    if cmd == "press":
+        press(int(text or 1))
+        sys.exit()
     a = np.concatenate([synth(text), silence(1.5)])
     if cmd == "say":
         play(a)
