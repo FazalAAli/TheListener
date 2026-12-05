@@ -9,6 +9,7 @@ import time
 
 import numpy as np
 
+import actions
 import meeting
 import stt
 
@@ -164,7 +165,21 @@ class Listener:
             done = self.meetings.stop("voice")
         elif intent == "start":
             done = self.meetings.start("voice", since=m["ts_end"])
-        else:  # P4 will route these to the LLM + tools
-            notify("Heard", cmd)
+        else:  # LLM latency (~2-5 s) must not stall the transcriber thread
+            threading.Thread(target=self.act, args=(cid, cmd, m), daemon=True).start()
             return
         self.store.q("UPDATE commands SET status=? WHERE id=?", ("done" if done else "noop", cid))
+
+    def act(self, cid, cmd, m):
+        try:
+            ctx = "\n".join(t for (t,) in self.store.q(
+                "SELECT text FROM segments WHERE ts_end >= ? AND id < ? ORDER BY id",
+                (m["ts_start"] - 300, m["id"])))
+            out = actions.route(cmd, ctx)
+            status, title, msg = actions.execute(out)
+            self.log(f"command #{cid} -> {json.dumps(out)}")
+        except Exception as e:
+            status, title, msg = "failed", "Listener: command failed", f"{cmd}: {e}"
+            self.log(f"command #{cid} failed: {e!r}")
+        self.store.q("UPDATE commands SET status=? WHERE id=?", (status, cid))
+        notify(title, msg)

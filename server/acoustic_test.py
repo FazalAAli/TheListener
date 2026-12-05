@@ -103,6 +103,31 @@ def check_meeting(via="voice"):
     return ok
 
 
+ACTIONS = [
+    ("b", "Can you send me the Q3 numbers before Monday?", None),
+    ("a", "Hey Listener, add that to my inbox.", "inbox"),
+    ("a", "Hey Listener, note that the launch moved to next Tuesday.", "note"),
+    ("a", "Hey Listener, what day is it today?", "reply"),
+]
+
+
+def check_actions():
+    lines = lambda p: p.read_text().splitlines() if p.exists() else []
+    jama, notes = MOCK / "jama_inbox.jsonl", MOCK / "notifications.jsonl"
+    j0, n0 = len(lines(jama)), len(lines(notes))
+    t0 = run(ACTIONS, gap=3.0, settle=20)
+    cmds = rows("SELECT text, status FROM commands WHERE ts >= ? ORDER BY id", t0)
+    new_jama, pushes = lines(jama)[j0:], lines(notes)[n0:]
+    print("commands:", *cmds, sep="\n  ")
+    print("jama:", *new_jama, sep="\n  ")
+    print("notifications:", *pushes, sep="\n  ")
+    ok = (len(cmds) == 3 and all(s == "done" for _, s in cmds) and len(new_jama) == 1
+          and "q3" in new_jama[0].lower() and any('"Noted"' in p and "tuesday" in p.lower() for p in pushes)
+          and any('"Listener"' in p and "saturday" in p.lower() for p in pushes))
+    print("PASS" if ok else "FAIL")
+    return ok
+
+
 if __name__ == "__main__":
-    tests = {"wake": check_wake, "meeting": check_meeting, "meeting-button": lambda: check_meeting("button")}
+    tests = {"actions": check_actions, "wake": check_wake, "meeting": check_meeting, "meeting-button": lambda: check_meeting("button")}
     sys.exit(0 if tests[sys.argv[1]]() else 1)

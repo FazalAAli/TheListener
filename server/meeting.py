@@ -38,7 +38,9 @@ Return ONLY a JSON object:
 
 owner = "me" when the item is for the OWNER: first-person commitments ("I'll", "I will", "let me",
 "I need to") or things explicitly asked of the person being addressed as "you" by name-less
-requests aimed at the owner. Items clearly taken by a named person get that name. Keep "text"
+requests aimed at the owner. There are no speaker labels, so you cannot tell who said an "I'll ...":
+EVERY first-person commitment is owner "me", never "unassigned" (false positives are fine; the
+owner triages them). Items clearly taken by a named person get that name. Keep "text"
 short and self-contained (someone reading it in a todo list without context must understand it).
 Use empty lists when there is nothing."""
 
@@ -72,6 +74,13 @@ def llm_json(system, user, models=MODELS, tries=3):
                 last = e
                 time.sleep(2 ** attempt)
     raise RuntimeError(f"LLM failed on all models: {last!r}")
+
+
+def jama_inbox(texts):
+    """Mock of Connect-RPC CreateInboxItems: each line is exactly the request body."""
+    MOCK.mkdir(exist_ok=True)
+    with open(JAMA, "a") as f:
+        f.write(json.dumps({"texts": texts}) + "\n")
 
 
 def _slug(s):
@@ -195,7 +204,7 @@ class Meetings:
         note = self.write_note(mid, start, ts_end - ts_start, title, notes, transcript, model)
         mine = [a for a in notes.get("action_items", []) if str(a.get("owner", "")).lower() == "me"]
         if mine:
-            self.jama_inbox([self._item_text(a, title) for a in mine])
+            jama_inbox([self._item_text(a, title) for a in mine])
         self.store.q("UPDATE meetings SET title=?, note=?, status='done' WHERE id=?", (title, str(note), mid))
         self.log(f"meeting #{mid} done: {title!r}, {len(mine)} inbox items, note {note.name}")
         self.notify("Meeting notes ready", f"{title}: {len(mine)} action item(s) sent to inbox")
@@ -226,9 +235,3 @@ class Meetings:
         ]
         path.write_text("\n".join(body))
         return path
-
-    def jama_inbox(self, texts):
-        """Mock of Connect-RPC CreateInboxItems: each line is exactly the request body."""
-        MOCK.mkdir(exist_ok=True)
-        with open(JAMA, "a") as f:
-            f.write(json.dumps({"texts": texts}) + "\n")
