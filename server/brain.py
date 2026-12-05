@@ -1,6 +1,8 @@
-"""Listener pipeline: frames -> VAD -> Whisper -> SQLite transcript (P1)."""
+"""Listener pipeline: frames -> VAD -> Whisper -> SQLite transcript (P1) -> wake phrase (P2)."""
+import difflib
 import json
 import pathlib
+import re
 import sqlite3
 import threading
 import time
@@ -10,6 +12,42 @@ import numpy as np
 import stt
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+MOCK = ROOT / "mock"   # stand-ins for Gotify / Obsidian / Jama until the real integrations land
+
+WAKE_WORD = "listener"
+NOT_WAKE = {"listen", "listens", "listened", "listening", "listeners", "listenable"}
+FOLLOW_UP_S = 8  # bare "hey listener" -> the next utterance within this window is the command
+_START = re.compile(r"^\s*(?:(?:hey|hi|ok|okay|yo|a)[\s,.!]+)?(\w+)[\s,.!?:;-]*(.*)$", re.I | re.S)
+_HEY = re.compile(r"\bhey[\s,.!]+(\w+)[\s,.!?:;-]*(.*)$", re.I | re.S)
+
+
+def _is_wake(word):
+    w = word.lower()
+    return w not in NOT_WAKE and difflib.SequenceMatcher(None, w, WAKE_WORD).ratio() >= 0.8
+
+
+_BARE = re.compile(r"^\W*(?:hey|hi|ok|okay)\W+(?:listen|listener|listening)\W*$", re.I)
+
+
+def wake(text):
+    """Return the command after the wake phrase ('' if just the phrase), or None if no wake.
+    Matches at the start of an utterance ("Hey Listener, ..." / "Listener ...") or after "hey"
+    anywhere (no pause between chatter and the wake phrase). Whisper often hears a lone
+    "Hey Listener." as "Hey, listen": an utterance that is *only* that counts as a bare wake."""
+    if _BARE.match(text):
+        return ""
+    for m in (_START.match(text), _HEY.search(text)):
+        if m and _is_wake(m.group(1)):
+            return m.group(2).strip().rstrip(".!?").strip()
+    return None
+
+
+def notify(title, message):
+    """Mock Gotify: one JSON line per push."""
+    MOCK.mkdir(exist_ok=True)
+    with open(MOCK / "notifications.jsonl", "a") as f:
+        f.write(json.dumps({"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "title": title,
+                            "message": message}) + "\n")
 
 
 class Store:
@@ -22,6 +60,8 @@ class Store:
             CREATE TABLE IF NOT EXISTS segments (
                 id INTEGER PRIMARY KEY, ts_start REAL, ts_end REAL, text TEXT,
                 wav TEXT, offset_s REAL, asr_s REAL, meeting_id INTEGER);
+            CREATE TABLE IF NOT EXISTS commands (
+                id INTEGER PRIMARY KEY, ts REAL, text TEXT, segment_id INTEGER, status TEXT);
             CREATE TABLE IF NOT EXISTS meetings (
                 id INTEGER PRIMARY KEY, ts_start REAL, ts_end REAL, wav TEXT,
                 title TEXT, note TEXT, status TEXT);
@@ -47,6 +87,7 @@ class Listener:
         self.asr = stt.Transcriber(self.on_text, model)
         self.asr.start()
         self.carry = np.zeros(0, np.int16)
+        self.awaiting_until = 0.0  # set by a bare wake phrase
 
     # --- called from the asyncio loop -------------------------------------------------------
     def audio(self, pcm, wav, offset_s):
@@ -76,3 +117,18 @@ class Listener:
             "INSERT INTO segments (ts_start, ts_end, text, wav, offset_s, asr_s) VALUES (?,?,?,?,?,?)",
             (m["ts_start"], m["ts_end"], m["text"], m["wav"], m["offset_s"], m["asr_s"]))
         self.log("heard " + json.dumps({k: m[k] for k in ("id", "text", "asr_s", "backlog")}))
+        cmd = wake(m["text"])
+        if cmd is None and m["ts_start"] <= self.awaiting_until:
+            cmd = m["text"].strip().rstrip(".!?")
+        if cmd == "":
+            self.awaiting_until = m["ts_end"] + FOLLOW_UP_S
+            self.log("wake phrase, waiting for command")
+        elif cmd is not None:
+            self.awaiting_until = 0.0
+            self.command(cmd, m)
+
+    def command(self, cmd, m):
+        cid = self.store.insert("INSERT INTO commands (ts, text, segment_id, status) VALUES (?,?,?,?)",
+                                (m["ts_start"], cmd, m["id"], "heard"))
+        self.log(f"command #{cid}: {cmd}")
+        notify("Heard", cmd)
