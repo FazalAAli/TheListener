@@ -1,0 +1,6 @@
+firmware/include/secrets.h
+.platformio/
+firmware/.pio/
+server/archive/
+__pycache__/
+HANDOFF.md
