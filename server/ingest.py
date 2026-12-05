@@ -10,6 +10,7 @@ import json
 import pathlib
 import struct
 import sys
+import traceback
 import wave
 
 RATE = 16000
@@ -61,6 +62,14 @@ def log_event(out, rec, **fields):
     print("event", event, flush=True)
 
 
+def safe(fn, *args):
+    """Listener bugs must never cost the raw recording or the device connection."""
+    try:
+        fn(*args)
+    except Exception:
+        print(f"listener error in {fn.__name__}:\n{traceback.format_exc()}", flush=True)
+
+
 async def handle(reader, writer, out, listener=None):
     peer = writer.get_extra_info("peername")
     print("connected", peer, flush=True)
@@ -73,12 +82,12 @@ async def handle(reader, writer, out, listener=None):
             if typ == T_AUDIO:
                 rec.write(payload)
                 if listener:
-                    listener.audio(payload, rec.name, rec.n / RATE)
+                    safe(listener.audio, payload, rec.name, rec.n / RATE)
             elif typ == T_BUTTON and payload:
                 kind = BUTTONS.get(payload[0], payload[0])
                 log_event(out, rec, button=kind)
                 if listener:
-                    listener.button(kind)
+                    safe(listener.button, kind)
             elif typ == T_INFO:
                 log_event(out, rec, info=payload.decode(errors="replace"))
     except TimeoutError:

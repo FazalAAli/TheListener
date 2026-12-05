@@ -8,6 +8,7 @@ import os
 import queue
 import threading
 import time
+import traceback
 
 import numpy as np
 
@@ -92,14 +93,17 @@ class Transcriber(threading.Thread):
         self.q.put((audio, meta))
 
     def run(self):
-        while True:
+        while True:  # never let one bad utterance kill transcription for good
             audio, meta = self.q.get()
-            t = time.time()
-            meta["text"] = transcribe(self.model, audio, hotwords=self.hotwords)
-            meta["asr_s"] = round(time.time() - t, 2)
-            meta["backlog"] = self.q.qsize()
-            if meta["text"]:
-                self.on_text(meta)
+            try:
+                t = time.time()
+                meta["text"] = transcribe(self.model, audio, hotwords=self.hotwords)
+                meta["asr_s"] = round(time.time() - t, 2)
+                meta["backlog"] = self.q.qsize()
+                if meta["text"]:
+                    self.on_text(meta)
+            except Exception:
+                print("transcriber error:\n" + traceback.format_exc(), flush=True)
 
 
 def transcribe(model, audio, **kw):
