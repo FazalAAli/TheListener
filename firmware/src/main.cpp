@@ -15,6 +15,7 @@
 #include <WiFi.h>
 #include <ESP_I2S.h>
 #include <freertos/message_buffer.h>
+#include <esp_task_wdt.h>
 
 #ifdef USB_STREAM
   #define LINK Serial
@@ -36,6 +37,9 @@ constexpr int8_t SLOT = I2S_STD_SLOT_LEFT;
 constexpr size_t BACKLOG_BYTES = 64 * (sizeof(int16_t) * SAMPLES + sizeof(size_t));
 constexpr uint32_t LONG_PRESS_MS = 1000, DEBOUNCE_MS = 30, RECONNECT_MS = 2000;
 constexpr uint8_t T_AUDIO = 1, T_BUTTON = 2, T_INFO = 3;
+// Self-healing: the board sits unattended, so every stuck state ends in a reconnect or reboot.
+// WDT > worst-case blocking write (10 x 1 s select retries in NetworkClient::write).
+constexpr uint32_t WDT_MS = 30000, WIFI_KICK_MS = 30000, REBOOT_OFFLINE_MS = 120000, MIC_STALL_MS = 10000;
 
 I2SClass i2s;
 WiFiClient client;
@@ -126,13 +130,35 @@ void setup() {
   setupI2S();
   // Core 1 next to loop(), higher priority: blocks on I2S DMA, so it only wakes every 32 ms.
   xTaskCreatePinnedToCore(micTask, "mic", 4096, nullptr, 5, nullptr, 1);
+  esp_task_wdt_config_t wdt = {WDT_MS, 0, true};  // panic -> reboot if loop() hangs
+  esp_task_wdt_reconfigure(&wdt);
+  esp_task_wdt_add(nullptr);
+}
+
+void watchdogs(bool online, bool gotAudio) {
+  static uint32_t lastOnline = millis(), lastAudio = millis(), lastKick = 0;
+  uint32_t now = millis();
+  esp_task_wdt_reset();
+  if (gotAudio || !online) lastAudio = now;  // mic stall only matters while we can send
+  if (online) lastOnline = now;
+  if (now - lastAudio > MIC_STALL_MS) { LOG("mic stalled, rebooting\n"); ESP.restart(); }
+#ifndef USB_STREAM
+  if (now - lastOnline > REBOOT_OFFLINE_MS) { LOG("offline too long, rebooting\n"); ESP.restart(); }
+  if (now - lastOnline > WIFI_KICK_MS && now - lastKick > WIFI_KICK_MS) {
+    LOG("offline %lus, wifi status %d, kicking wifi\n", (now - lastOnline) / 1000, WiFi.status());
+    lastKick = now;
+    WiFi.disconnect();
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+  }
+#endif
 }
 
 void loop() {
   pollButton();
   // Hold frames in the backlog while offline; they go out once reconnected.
-  if (!ensureConnected()) { delay(10); return; }
+  if (!ensureConnected()) { watchdogs(false, false); delay(10); return; }
   size_t got = xMessageBufferReceive(backlog, pcm, sizeof(pcm), pdMS_TO_TICKS(50));
+  watchdogs(true, got > 0);
 #ifdef USB_STREAM
   if (got) sendFrame(T_AUDIO, pcm, got);
 #else

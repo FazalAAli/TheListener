@@ -19,7 +19,14 @@
         in {
           default = pkgs.mkShell {
             # platformio bundles esptool + the ESP32 toolchain.
-            packages = [ pio pkgs.python313 ];
+            # faster-whisper bundles Silero VAD (onnx), so no torch / RealtimeSTT needed.
+            # piper-tts: synthesizes test speech played through the speakers.
+            packages = [
+              pio
+              (pkgs.python313.withPackages (ps: [ ps.faster-whisper ]))
+              # Wrapped: as a direct input its py3.14 PYTHONPATH leaks into the 3.13 env.
+              (pkgs.writeShellScriptBin "piper" ''exec ${pkgs.piper-tts}/bin/piper "$@"'')
+            ];
             # Project-local pio home: its penv is tied to this shell's python/glibc, so a
             # shared ~/.platformio built by another nix python breaks it.
             shellHook = ''export PLATFORMIO_CORE_DIR="$PWD/.platformio"'';

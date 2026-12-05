@@ -61,7 +61,7 @@ def log_event(out, rec, **fields):
     print("event", event, flush=True)
 
 
-async def handle(reader, writer, out):
+async def handle(reader, writer, out, listener=None):
     peer = writer.get_extra_info("peername")
     print("connected", peer, flush=True)
     rec = Recorder(out)
@@ -72,8 +72,13 @@ async def handle(reader, writer, out):
             payload = await asyncio.wait_for(reader.readexactly(length), IDLE_S)
             if typ == T_AUDIO:
                 rec.write(payload)
+                if listener:
+                    listener.audio(payload, rec.name, rec.n / RATE)
             elif typ == T_BUTTON and payload:
-                log_event(out, rec, button=BUTTONS.get(payload[0], payload[0]))
+                kind = BUTTONS.get(payload[0], payload[0])
+                log_event(out, rec, button=kind)
+                if listener:
+                    listener.button(kind)
             elif typ == T_INFO:
                 log_event(out, rec, info=payload.decode(errors="replace"))
     except TimeoutError:
@@ -88,7 +93,10 @@ async def handle(reader, writer, out):
 
 async def main(out, port):
     out.mkdir(parents=True, exist_ok=True)
-    server = await asyncio.start_server(lambda r, w: handle(r, w, out), "0.0.0.0", port)
+    import brain  # heavy (loads Whisper); tests import ingest without it
+
+    listener = brain.Listener(log=lambda s: print(s, flush=True))
+    server = await asyncio.start_server(lambda r, w: handle(r, w, out, listener), "0.0.0.0", port)
     print(f"listening on :{port}, writing to {out.resolve()}", flush=True)
     async with server:
         await server.serve_forever()

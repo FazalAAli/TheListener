@@ -7,3 +7,4 @@ HANDOFF.md
 .env
 mock/
 DUET_API.md
+server/data/
