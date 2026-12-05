@@ -4,3 +4,6 @@ firmware/.pio/
 server/archive/
 __pycache__/
 HANDOFF.md
+.env
+mock/
+DUET_API.md

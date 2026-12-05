@@ -1,5 +1,7 @@
 """Self-check: framing, WAV rotation, button log. Run: python test_ingest.py"""
 import asyncio
+import contextlib
+import io
 import json
 import pathlib
 import struct
@@ -36,6 +38,26 @@ with tempfile.TemporaryDirectory() as d:
             assert f.getnframes() == 512 and f.getframerate() == 16000
     event = json.loads((out / "events.jsonl").read_text())
     assert event["button"] == "long" and event["offset_s"] == 0.032, event
+
+
+# Idle timeout: a link that goes quiet without FIN (board reset) is closed and its WAV finalized.
+async def stale(out):
+    ingest.IDLE_S, ingest.ROTATE_SAMPLES = 0.2, 10**9
+    server = await asyncio.start_server(lambda r, w: ingest.handle(r, w, out), "127.0.0.1", 0)
+    _, w = await asyncio.open_connection("127.0.0.1", server.sockets[0].getsockname()[1])
+    w.write(frame(ingest.T_INFO, b"reset=POWERON") + frame(ingest.T_AUDIO, b"\x01\x00" * 512))
+    await w.drain()
+    await asyncio.sleep(0.5)  # socket left open, nothing sent
+    server.close()
+
+
+with tempfile.TemporaryDirectory() as d:
+    out = pathlib.Path(d)
+    log = io.StringIO()
+    with contextlib.redirect_stdout(log):
+        asyncio.run(stale(out))
+    assert "idle timeout" in log.getvalue() and "disconnected" in log.getvalue(), log.getvalue()
+    assert json.loads((out / "events.jsonl").read_text())["info"] == "reset=POWERON"
 
 # Serial resync: boot-log noise before a frame, partial frame left in the buffer.
 import serial_capture

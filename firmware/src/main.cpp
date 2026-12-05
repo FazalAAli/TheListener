@@ -1,8 +1,11 @@
 // TheListener P0: stream INMP441 audio + boot button events to ingest server over TCP.
 //
 // Wire format, one frame at a time: [type u8][len u16 LE][payload]
-//   type 1 = audio, payload = 16 kHz mono int16 LE PCM
+//   type 1 = audio, payload = 16 kHz mono int16 LE PCM (512 samples = 32 ms)
 //   type 2 = button, payload = 1 byte (1 = short press, 2 = long press)
+//   type 3 = info, payload = ASCII status, sent on every connect (reset reason, rssi, drops)
+//
+// A mic task reads I2S into a 2 s message buffer so WiFi stalls don't drop audio; loop() drains it.
 //
 // Build env `usb` (-DUSB_STREAM) sends the same frames over USB serial instead of WiFi,
 // for bench tests with server/serial_capture.py. Logging is off there (it would corrupt frames).
@@ -11,6 +14,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <ESP_I2S.h>
+#include <freertos/message_buffer.h>
 
 #ifdef USB_STREAM
   #define LINK Serial
@@ -27,13 +31,32 @@ constexpr int SAMPLES = 512;            // 32 ms per frame
 constexpr int GAIN_SHIFT = 14;          // 32->16 bit. Lower = louder. Tune by ear on the WAVs.
 // ponytail: L/R->GND puts the mic in the left slot; if the WAVs are silent, flip to RIGHT.
 constexpr int8_t SLOT = I2S_STD_SLOT_LEFT;
+// ponytail: 64 frames = 2 s of backlog (~66 KB; largest free block ~110 KB). Longer outages drop
+// audio; SD buffer is the upgrade. Each message costs its bytes + a 4-byte length header.
+constexpr size_t BACKLOG_BYTES = 64 * (sizeof(int16_t) * SAMPLES + sizeof(size_t));
 constexpr uint32_t LONG_PRESS_MS = 1000, DEBOUNCE_MS = 30, RECONNECT_MS = 2000;
-constexpr uint8_t T_AUDIO = 1, T_BUTTON = 2;
+constexpr uint8_t T_AUDIO = 1, T_BUTTON = 2, T_INFO = 3;
 
 I2SClass i2s;
 WiFiClient client;
-int32_t raw[SAMPLES];
-int16_t pcm[SAMPLES];
+MessageBufferHandle_t backlog;
+volatile uint32_t dropped = 0;          // frames lost because the backlog was full
+int16_t pcm[SAMPLES];                   // loop()'s copy of one frame
+
+void micTask(void*) {
+  static int32_t raw[SAMPLES];
+  static int16_t out[SAMPLES];
+  // INMP441 output thumps for ~0.5 s after power-up; drop it.
+  for (int i = 0; i < RATE / 2 / SAMPLES + 1; i++) i2s.readBytes((char*)raw, sizeof(raw));
+  while (true) {
+    int n = i2s.readBytes((char*)raw, sizeof(raw)) / sizeof(int32_t);
+    for (int i = 0; i < n; i++) {
+      int32_t s = raw[i] >> GAIN_SHIFT;
+      out[i] = s > 32767 ? 32767 : s < -32768 ? -32768 : s;
+    }
+    if (n && !xMessageBufferSend(backlog, out, n * sizeof(int16_t), 0)) dropped++;
+  }
+}
 
 void setupI2S() {
   i2s.setPins(PIN_SCK, PIN_WS, -1, PIN_SD);
@@ -41,8 +64,6 @@ void setupI2S() {
     LOG("I2S init failed\n");
     while (true) delay(1000);
   }
-  // INMP441 output thumps for ~0.5 s after power-up; drop it.
-  for (int i = 0; i < RATE / 2 / SAMPLES + 1; i++) i2s.readBytes((char*)raw, sizeof(raw));
 }
 
 bool sendFrame(uint8_t type, const void* data, uint16_t len) {
@@ -50,7 +71,7 @@ bool sendFrame(uint8_t type, const void* data, uint16_t len) {
   return LINK.write(hdr, 3) == 3 && LINK.write((const uint8_t*)data, len) == len;
 }
 
-// ponytail: audio and button presses while offline are dropped; SD buffering comes later.
+// ponytail: button presses while offline are dropped; audio survives up to BACKLOG_BYTES.
 bool ensureConnected() {
 #ifdef USB_STREAM
   return true;
@@ -61,7 +82,11 @@ bool ensureConnected() {
   lastTry = millis();
   if (!client.connect(SERVER_HOST, SERVER_PORT, 1000)) return false;
   client.setNoDelay(true);
-  LOG("connected to server\n");
+  char info[96];
+  int len = snprintf(info, sizeof(info), "reset=%d rssi=%d dropped=%lu uptime_s=%lu",
+                     (int)esp_reset_reason(), WiFi.RSSI(), (unsigned long)dropped, millis() / 1000);
+  sendFrame(T_INFO, info, len);
+  LOG("connected: %s\n", info);
   return true;
 #endif
 }
@@ -82,6 +107,8 @@ void pollButton() {
 }
 
 void setup() {
+  // Allocate before WiFi: afterwards the heap is too fragmented for one 66 KB block.
+  backlog = xMessageBufferCreate(BACKLOG_BYTES);
   pinMode(PIN_BTN, INPUT_PULLUP);
 #ifdef USB_STREAM
   Serial.begin(921600);  // 32 KB/s of audio needs > 320 kbaud
@@ -91,19 +118,27 @@ void setup() {
   WiFi.setSleep(false);  // modem sleep adds latency and drops packets at this rate
   WiFi.begin(WIFI_SSID, WIFI_PASS);
 #endif
+  if (!backlog) {
+    LOG("backlog alloc failed (%u bytes, largest free block %u)\n", (unsigned)BACKLOG_BYTES,
+        (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    while (true) delay(1000);
+  }
   setupI2S();
+  // Core 1 next to loop(), higher priority: blocks on I2S DMA, so it only wakes every 32 ms.
+  xTaskCreatePinnedToCore(micTask, "mic", 4096, nullptr, 5, nullptr, 1);
 }
 
 void loop() {
-  int n = i2s.readBytes((char*)raw, sizeof(raw)) / sizeof(int32_t);
-  for (int i = 0; i < n; i++) {
-    int32_t s = raw[i] >> GAIN_SHIFT;
-    pcm[i] = s > 32767 ? 32767 : s < -32768 ? -32768 : s;
-  }
   pollButton();
+  // Hold frames in the backlog while offline; they go out once reconnected.
+  if (!ensureConnected()) { delay(10); return; }
+  size_t got = xMessageBufferReceive(backlog, pcm, sizeof(pcm), pdMS_TO_TICKS(50));
 #ifdef USB_STREAM
-  sendFrame(T_AUDIO, pcm, n * sizeof(int16_t));
+  if (got) sendFrame(T_AUDIO, pcm, got);
 #else
-  if (ensureConnected() && !sendFrame(T_AUDIO, pcm, n * sizeof(int16_t))) client.stop();
+  if (got && !sendFrame(T_AUDIO, pcm, got)) {
+    LOG("send failed, reconnecting\n");
+    client.stop();
+  }
 #endif
 }

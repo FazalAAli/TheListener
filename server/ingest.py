@@ -14,8 +14,9 @@ import wave
 
 RATE = 16000
 ROTATE_SAMPLES = RATE * 300  # 5-minute files
-T_AUDIO, T_BUTTON = 1, 2
+T_AUDIO, T_BUTTON, T_INFO = 1, 2, 3
 BUTTONS = {1: "short", 2: "long"}
+IDLE_S = 5  # audio arrives every 32 ms; silence this long = dead link (board reset / WiFi drop)
 
 
 class Recorder:
@@ -48,10 +49,10 @@ class Recorder:
             self.wav = None
 
 
-def log_event(out, rec, kind):
+def log_event(out, rec, **fields):
     event = {
         "t": datetime.datetime.now().isoformat(timespec="milliseconds"),
-        "button": kind,
+        **fields,
         "file": rec.name,
         "offset_s": round(rec.n / RATE, 3),
     }
@@ -66,12 +67,17 @@ async def handle(reader, writer, out):
     rec = Recorder(out)
     try:
         while True:
-            typ, length = struct.unpack("<BH", await reader.readexactly(3))
-            payload = await reader.readexactly(length)
+            hdr = await asyncio.wait_for(reader.readexactly(3), IDLE_S)
+            typ, length = struct.unpack("<BH", hdr)
+            payload = await asyncio.wait_for(reader.readexactly(length), IDLE_S)
             if typ == T_AUDIO:
                 rec.write(payload)
             elif typ == T_BUTTON and payload:
-                log_event(out, rec, BUTTONS.get(payload[0], payload[0]))
+                log_event(out, rec, button=BUTTONS.get(payload[0], payload[0]))
+            elif typ == T_INFO:
+                log_event(out, rec, info=payload.decode(errors="replace"))
+    except TimeoutError:
+        print("idle timeout", peer, flush=True)
     except (asyncio.IncompleteReadError, ConnectionError):
         pass
     finally:
